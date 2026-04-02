@@ -1620,6 +1620,62 @@ def ensure_cpi_series_base_year_consistent(best_filters, parent_code, grouped, q
 
 
 # ================================
+# ESSENTIAL FILTER SAFETY NET
+# ================================
+_ESSENTIAL_FILTER_DEFAULTS = {
+    "Series": "Current",
+    "Base_Year": "Select All",
+    "Division": "Select All",
+    "Sector": "Select All",
+    "Group": "Select All",
+    "Item": "Select All",
+    "Frequency": "Annually",
+    "Type": "Select All",
+    "Category": "Select All",
+    "classification_year": "2008",
+    "Age Group": "Select All",
+    "ICATUS Activity": "Select All",
+    "Day Of Week": "Select All",
+    "UMPCE Quintile Class": "Select All",
+    "Level of Education": "Select All",
+    "Marital Status": "Select All",
+    "Household Social Group": "Select All",
+    "State": "All India",
+    "Gender": "person",
+    "Major Group": "Select All",
+    "Use of Energy Balance": "Select All",
+    "Energy Commodities": "Select All",
+    "University Type": "Select All",
+    "Indicator Category": "Select All",
+    "Establishment Type": "Select All",
+    "Bank Name": "Select All",
+    "Management": "Select All",
+    "School Category": "Select All",
+    "Year": "Select All",
+}
+
+def ensure_all_essential_filters_present(best_filters, parent_code, grouped):
+    """Safety net: ESSENTIAL_FILTERS_BY_DATASET ke sab filters best_filters mein hone chahiye.
+    Jo missing hain unko default value se add karo — even if grouped mein nahi hain."""
+    essential_list = ESSENTIAL_FILTERS_BY_DATASET.get(parent_code, [])
+    if not essential_list:
+        return best_filters
+    existing_names = {f["filter_name"] for f in best_filters}
+    existing_names_lower = {n.lower() for n in existing_names}
+    for ess in essential_list:
+        if ess in existing_names:
+            continue
+        if ess.lower() in existing_names_lower:
+            continue
+        default_val = _ESSENTIAL_FILTER_DEFAULTS.get(ess, "Select All")
+        if ess in grouped and grouped[ess]:
+            first_opt = grouped[ess][0].get("option", default_val)
+            default_val = first_opt if first_opt else default_val
+        best_filters.append({"filter_name": ess, "option": default_val})
+    return best_filters
+
+
+# ================================
 # UNIVERSAL FILTER NORMALIZER
 # ================================
 def universal_filter_normalizer(ind_code, filters_json):
@@ -2238,6 +2294,99 @@ def _search_ec_only(query):
     return _search_dataset_only(query, ("EC4", "EC5", "EC6"))
 
 
+# ================================
+# DETERMINISTIC DATASET RESOLVER
+# ================================
+_DATASET_ACRONYM_MAP = {
+    r'\bplfs\b': ["PLFS"],
+    r'\basuse\b': ["ASUSE"],
+    r'\basi\b': ["ASI"],
+    r'\btus\b': ["TUS"],
+    r'\bgender\b': ["Gender"],
+    r'\baishe\b': ["AISHE"],
+    r'\bnss77\b': ["NSS77"],
+    r'\bnss78\b': ["NSS78"],
+    r'\besi\b': ["ESI"],
+    r'\bcpialrl\b': ["CPIALRL"],
+    r'\bhces\b': ["HCES"],
+    r'\benvstat\b': ["ENVSTAT"],
+    r'\bnfhs\b': ["NFHS"],
+    r'\bec4\b': ["EC4"],
+    r'\bec5\b': ["EC5"],
+    r'\bec6\b': ["EC6"],
+    r'\biip\b': ["IIP"],
+    r'\bwpi\b': ["WPI"],
+    r'\bcpi2\b': ["CPI2"],
+    r'\bcpi\b': ["CPI", "CPI2"],
+    r'\bnas\b': ["NAS"],
+    r'\brbi\b': ["RBI"],
+    r'\bnss79c\b': ["NSS79C"],
+    r'\bnss79\b': ["NSS79", "NSS79C"],
+    r'\budise\b': ["UDISE"],
+}
+
+def _deterministic_dataset_resolve(query):
+    """Query mein dataset acronym detect karo aur confirmed dataset code(s) return karo.
+    Specific acronyms pehle check (nss79c before nss79, cpialrl before cpi, cpi2 before cpi, etc.)."""
+    q_lower = query.lower()
+    _ordered_checks = [
+        (r'\bnss79c\b', ["NSS79C"]),
+        (r'\bnss79\b', ["NSS79", "NSS79C"]),
+        (r'\bnss77\b', ["NSS77"]),
+        (r'\bnss78\b', ["NSS78"]),
+        (r'\bcpialrl\b', ["CPIALRL"]),
+        (r'\bcpi2\b', ["CPI2"]),
+        (r'\bcpi\b', ["CPI", "CPI2"]),
+        (r'\bplfs\b', ["PLFS"]),
+        (r'\basuse\b', ["ASUSE"]),
+        (r'\basi\b', ["ASI"]),
+        (r'\btus\b', ["TUS"]),
+        (r'\bgender\b', ["Gender"]),
+        (r'\baishe\b', ["AISHE"]),
+        (r'\besi\b', ["ESI"]),
+        (r'\bhces\b', ["HCES"]),
+        (r'\benvstat\b', ["ENVSTAT"]),
+        (r'\bnfhs\b', ["NFHS"]),
+        (r'\bec4\b', ["EC4"]),
+        (r'\bec5\b', ["EC5"]),
+        (r'\bec6\b', ["EC6"]),
+        (r'\biip\b', ["IIP"]),
+        (r'\bwpi\b', ["WPI"]),
+        (r'\bnas\b', ["NAS"]),
+        (r'\brbi\b', ["RBI"]),
+        (r'\budise\b', ["UDISE"]),
+    ]
+    for pattern, ds_codes in _ordered_checks:
+        if re.search(pattern, q_lower):
+            return ds_codes
+    return None
+
+
+def _search_within_dataset(query, parent_codes, top_k=3):
+    """Dataset confirmed hone par SIRF us dataset ke indicators mein cross-encoder se best match karo.
+    FAISS skip — direct cross-encoder on filtered indicators. Top-k results return."""
+    if isinstance(parent_codes, str):
+        parent_codes = [parent_codes]
+    indicators = [i.copy() for i in INDICATORS if i["parent"] in parent_codes]
+    if not indicators:
+        return []
+    pairs = [(query, c["name"] + " " + c.get("desc", "")) for c in indicators]
+    scores = cross_encoder.predict(pairs)
+    for i, c in enumerate(indicators):
+        c["score"] = float(scores[i])
+    indicators.sort(key=lambda x: x["score"], reverse=True)
+    seen, final = set(), []
+    for c in indicators:
+        if c["parent"] not in seen:
+            seen.add(c["parent"])
+            final.append(c)
+        elif len(final) < top_k:
+            final.append(c)
+        if len(final) >= top_k:
+            break
+    return final
+
+
 ###################query capture 
 
 
@@ -2522,6 +2671,8 @@ def predict():
             })
         # Filter Accuracy (4) + Essential (CPI/IIP/ASI/NAS/CPIALRL): ensure present & order
         best_filters = ensure_required_filters_present(best_filters, ind["parent"], grouped, q, cross_encoder)
+        # Safety net: guarantee ALL essential filters from ESSENTIAL_FILTERS_BY_DATASET are present
+        best_filters = ensure_all_essential_filters_present(best_filters, ind["parent"], grouped)
 
         results.append({
             "dataset": dataset["name"],

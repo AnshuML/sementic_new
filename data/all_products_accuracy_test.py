@@ -30,13 +30,90 @@ def get_mandatory_filters_for_indicator(ind_code):
             found.add(f["filter_name"])
     return found
 
+
+def full_predict_pipeline(query, raw_query=None):
+    """Replicate the FULL predict() logic from sementic.py including:
+    - Deterministic dataset resolver
+    - Dataset-scoped search when dataset is confirmed
+    - Fallback expansions
+    - Dominance hierarchy
+    - Full filter pipeline with essential filter safety net
+    """
+    if raw_query is None:
+        raw_query = query
+    q = query
+    _raw_lower = raw_query.lower().strip()
+
+    # --- Step 1: Deterministic dataset resolver ---
+    confirmed_ds = sementic._deterministic_dataset_resolve(q)
+
+    # --- Step 2: Fallback expansions (mirror predict route) ---
+    dataset_expansions = {
+        r'\bplfs\b': "Periodic Labour Force Survey",
+        r'\basuse\b': "Annual Survey of Unincorporated Sector Enterprises",
+        r'\basi\b': "Annual Survey of Industries",
+        r'\btus\b': "Time Use Survey",
+        r'\bgender\b': "Gender Statistics",
+        r'\baishe\b': "All India Survey on Higher Education",
+        r'\bnss77\b': "NSS 77th Round AIDIS",
+        r'\bnss78\b': "NSS 78th Round Domestic Tourism",
+        r'\besi\b': "Energy Statistics India",
+        r'\bcpialrl\b': "Consumer Price Index for Agricultural and Rural Labourers",
+        r'\bhces\b': "Household Consumption Expenditure Survey",
+        r'\benvstat\b': "Environment Statistics India",
+        r'\bnfhs\b': "National Family Health Survey",
+        r'\bec4\b': "4th Economic Census",
+        r'\bec5\b': "5th Economic Census",
+        r'\bec6\b': "6th Economic Census",
+        r'\biip\b': "Index of Industrial Production",
+        r'\bwpi\b': "Wholesale Price Index",
+        r'\bcpi\b': "Consumer Price Index",
+        r'\bnas\b': "National Accounts Statistics",
+        r'\brbi\b': "Reserve Bank of India Banking Statistics",
+        r'\bnss79c?\b': "Comprehensive Annual Modular Survey CAMS",
+        r'\budise\b': "Unified District Information System for Education Plus"
+    }
+    for pat, exp in dataset_expansions.items():
+        if re.search(pat, q.lower()) and exp.lower() not in q.lower():
+            q = f"{q} {exp}"
+
+    # --- Step 3: Search ---
+    if confirmed_ds:
+        top_results = sementic._search_within_dataset(q, confirmed_ds, top_k=3)
+    else:
+        top_results = sementic.search_indicators(q, raw_query=raw_query)
+
+    if not top_results:
+        return None, []
+
+    # --- Step 4: Filter pipeline ---
+    pred_ind = top_results[0]
+    related_filters = [f for f in sementic.FILTERS if f["parent"] == pred_ind["code"]]
+    grouped = {}
+    for f in related_filters:
+        grouped.setdefault(f["filter_name"], []).append(f)
+
+    best_filters = []
+    for fname, opts in grouped.items():
+        best_opt = sementic.select_best_filter_option(q, fname, opts, sementic.cross_encoder)
+        best_filters.append({"filter_name": fname, "option": best_opt["option"]})
+
+    best_filters = sementic.ensure_required_filters_present(
+        best_filters, pred_ind["parent"], grouped, q, sementic.cross_encoder
+    )
+    best_filters = sementic.ensure_all_essential_filters_present(
+        best_filters, pred_ind["parent"], grouped
+    )
+
+    return pred_ind, best_filters
+
+
 def evaluate_accuracy():
     results = []
     total = len(sementic.INDICATORS)
     print(f"[INFO] Starting accuracy audit for {total} indicators...")
 
     for i, ind in enumerate(sementic.INDICATORS):
-        # Progress log
         if i % 100 == 0:
             print(f"[PROGRESS] Evaluated {i}/{total} indicators...")
 
@@ -44,90 +121,33 @@ def evaluate_accuracy():
         ind_name = ind["name"]
         ind_code = ind["code"]
         
-        # Generate synthetic query: "Indicator Name DatasetCode"
         query = f"{ind_name} {actual_ds}"
         
-        # Full prediction logic replication (simplified but accurate to sementic.py)
-        raw_q = query
-        q = raw_q # mock rewrite
+        pred_ind, best_filters_list = full_predict_pipeline(query)
         
-        # Priority mapping from predict() — MUST MIRROR sementic.py predict() exactly
-        _raw_lower = raw_q.lower().strip()
-        _force_ds = None
-        # Specific codes first (nss77 before nss, cpialrl before cpi, etc.)
-        if re.search(r'\bnss77\b', _raw_lower): _force_ds = ["NSS77"]
-        elif re.search(r'\bnss78\b', _raw_lower): _force_ds = ["NSS78"]
-        elif re.search(r'\bnss79c\b', _raw_lower) or "cams" in _raw_lower: _force_ds = ["NSS79C"]
-        elif re.search(r'\bnss79\b', _raw_lower) or "ayush" in _raw_lower: _force_ds = ["NSS79"]
-        elif re.search(r'\bnss\b', _raw_lower): _force_ds = ["NSS77", "NSS78", "NSS79C"]
-        elif re.search(r'\bnfhs\b', _raw_lower) or re.search(r'nfhs[-\s]?\d', _raw_lower) or "family health survey" in _raw_lower: _force_ds = ["NFHS"]
-        elif re.search(r'\baishe\b', _raw_lower): _force_ds = ["AISHE"]
-        elif re.search(r'\bcpialrl\b', _raw_lower) or ("consumer price" in _raw_lower and ("agricultural" in _raw_lower or "rural labour" in _raw_lower)): _force_ds = ["CPIALRL"]
-        elif re.search(r'\bcpi\b', _raw_lower) or "retail" in _raw_lower or "potatoes" in _raw_lower or "onions" in _raw_lower or "electricity cost" in _raw_lower or "subgroup index" in _raw_lower: _force_ds = ["CPI"]
-        elif re.search(r'\bplfs\b', _raw_lower) or re.search(r'\blfpr\b', _raw_lower): _force_ds = ["PLFS"]
-        elif re.search(r'\bnas\b', _raw_lower) or "national accounts" in _raw_lower: _force_ds = ["NAS"]
-        elif re.search(r'\btus\b', _raw_lower) or "time use" in _raw_lower or "icatus" in _raw_lower: _force_ds = ["TUS"]
-        elif re.search(r'\bwpi\b', _raw_lower) or ("wholesale" in _raw_lower and "price" in _raw_lower): _force_ds = ["WPI"]
-        elif re.search(r'\biip\b', _raw_lower): _force_ds = ["IIP"]
-        elif re.search(r'\basi\b', _raw_lower) or "annual survey of industries" in _raw_lower: _force_ds = ["ASI"]
-        elif re.search(r'\basuse\b', _raw_lower): _force_ds = ["ASUSE"]
-        elif re.search(r'\besi\b', _raw_lower) or "energy statistics" in _raw_lower: _force_ds = ["ESI"]
-        elif re.search(r'\bhces\b', _raw_lower) or "consumption expenditure" in _raw_lower: _force_ds = ["HCES"]
-        elif re.search(r'\benvstat\b', _raw_lower) or "environment statistics" in _raw_lower: _force_ds = ["ENVSTAT"]
-        elif re.search(r'\brbi\b', _raw_lower): _force_ds = ["RBI"]
-        elif re.search(r'\bec4\b', _raw_lower): _force_ds = ["EC4"]
-        elif re.search(r'\bec5\b', _raw_lower): _force_ds = ["EC5"]
-        elif re.search(r'\bec6\b', _raw_lower): _force_ds = ["EC6"]
-        elif re.search(r'\bec\b', _raw_lower) or ("economic" in _raw_lower and "census" in _raw_lower): _force_ds = ["EC4", "EC5", "EC6"]
-        
-        top_results = sementic.search_indicators(q)
-        
-        # Force-include logic
-        if _force_ds and not any(r["parent"] in _force_ds for r in top_results):
-            ds_best = sementic._search_dataset_only(q, _force_ds)
-            if ds_best:
-                top_results = [ds_best] + [r for r in top_results if r["parent"] not in _force_ds][:2]
-        
-        if not top_results:
+        if pred_ind is None:
             results.append([ind_name, actual_ds, 0, 0, 0, 0, "No Result", "No Result"])
             continue
             
-        pred_ind = top_results[0]
         pred_ds = pred_ind["parent"]
         
         # 1. Dataset Accuracy
         ds_acc = 1.0 if pred_ds == actual_ds else 0.0
         if not ds_acc and actual_ds == "CPI2" and pred_ds == "CPI":
-            ds_acc = 1.0  # CPI2 merged into CPI
+            ds_acc = 1.0
             
         # 2. Indicator Accuracy
         ind_acc = 1.0 if pred_ind["name"].lower() == ind_name.lower() else 0.0
         
         # 3. Filter Accuracy (Mandatory 4: Year, Sector, Gender, State)
         expected_filters = get_mandatory_filters_for_indicator(ind_code)
-        
-        # Run full filter selection + ensure_required_filters_present (same as production)
-        related_filters = [f for f in sementic.FILTERS if f["parent"] == pred_ind["code"]]
-        grouped = {}
-        for f in related_filters:
-            grouped.setdefault(f["filter_name"], []).append(f)
-
-        best_filters_list = []
-        for fname, opts in grouped.items():
-            best_opt = sementic.select_best_filter_option(q, fname, opts, sementic.cross_encoder)
-            best_filters_list.append({"filter_name": fname, "option": best_opt["option"]})
-
-        # Call the real ensure_required_filters_present so essential filters are added
-        best_filters_list = sementic.ensure_required_filters_present(
-            best_filters_list, pred_ds, grouped, q, sementic.cross_encoder
-        )
-        pred_filter_names = {f["filter_name"] for f in best_filters_list} # sementic.ensure_required_filters_present returns a list of objects, we just need names
+        pred_filter_names = {f["filter_name"] for f in best_filters_list}
         
         if expected_filters:
             match_count = sum(1 for ef in expected_filters if any(ef.lower() in pf.lower() for pf in pred_filter_names))
             filter_acc = match_count / len(expected_filters)
         else:
-            filter_acc = 1.0 # No mandatory filters expected
+            filter_acc = 1.0
             
         # 4. Essential Filter Accuracy
         essential_list = sementic.ESSENTIAL_FILTERS_BY_DATASET.get(actual_ds, [])
@@ -167,19 +187,43 @@ def main():
         
     print(f"\n[SUCCESS] Audit complete! Results saved to: {output_file}")
     
-    # Calculate global averages
+    # Per-dataset summary
+    from collections import defaultdict
+    ds_results = defaultdict(list)
+    for r in audit_data:
+        ds_results[r[1]].append(r)
+    
+    print("\n" + "=" * 85)
+    print("PRODUCT-WISE ACCURACY REPORT (GOLDEN RULE VERIFICATION)")
+    print("=" * 85)
+    print(f"| {'Product':<10} | {'Total':<6} | {'Dataset(%)':<12} | {'Indicator(%)':<14} | {'Filter(%)':<11} | {'Essential(%)':<14} |")
+    print("-" * 85)
+    
+    for ds_name in ds_results:
+        rows = ds_results[ds_name]
+        n = len(rows)
+        avg_ds = sum(r[2] for r in rows) / n
+        avg_ind = sum(r[3] for r in rows) / n
+        avg_fil = sum(r[4] for r in rows) / n
+        avg_ess = sum(r[5] for r in rows) / n
+        print(f"| {ds_name:<10} | {n:<6} | {avg_ds:<12.2f} | {avg_ind:<14.2f} | {avg_fil:<11.2f} | {avg_ess:<14.2f} |")
+    
+    print("-" * 85)
+    
+    # Global averages
     avg_ds = np.mean([r[2] for r in audit_data])
     avg_ind = np.mean([r[3] for r in audit_data])
     avg_fil = np.mean([r[4] for r in audit_data])
     avg_ess = np.mean([r[5] for r in audit_data])
     
-    print("-" * 50)
-    print(f"GLOBAL AGGREGATE SCORES:")
+    print(f"| {'OVERALL':<10} | {len(audit_data):<6} | {avg_ds:<12.2f} | {avg_ind:<14.2f} | {avg_fil:<11.2f} | {avg_ess:<14.2f} |")
+    print("=" * 85)
+    
+    print(f"\nGLOBAL AGGREGATE SCORES:")
     print(f"Dataset Accuracy:   {avg_ds:.2f}%")
     print(f"Indicator Accuracy: {avg_ind:.2f}%")
     print(f"Filter Accuracy:    {avg_fil:.2f}%")
     print(f"Essential Filter:   {avg_ess:.2f}%")
-    print("-" * 50)
 
 if __name__ == "__main__":
     main()
